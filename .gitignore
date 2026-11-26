@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+market.db
+images/
+.DS_Store
+build/
+*.spec
