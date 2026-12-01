@@ -5,5 +5,12 @@ __pycache__/
 market.db
 images/
 .DS_Store
+compiled/
 build/
+dist/
 *.spec
+*.AppDir/
+*.AppImage
+*.dmg
+*.exe
+ssh_info.txt

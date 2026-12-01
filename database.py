@@ -147,6 +147,15 @@ class Database:
             ).fetchone()
         return row is not None and row[0] == password
 
+    def user_exists(self, username):
+        if not username:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return row is not None
+
     def update_username(self, old_username, new_username):
         try:
             with self._connect() as conn:
@@ -211,22 +220,22 @@ class Database:
 
     def rename_category(self, old_name, new_name):
         clean = new_name.strip()
-        if not clean or clean.lower() == old_name.lower():
+        if not clean or clean == old_name:
             return False
         try:
             with self._connect() as conn:
                 conflict = conn.execute(
-                    "SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND LOWER(name) != LOWER(?)",
+                    "SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND name != ?",
                     (clean, old_name),
                 ).fetchone()
                 if conflict:
                     return False
                 conn.execute(
-                    "UPDATE categories SET name = ? WHERE LOWER(name) = LOWER(?)",
+                    "UPDATE categories SET name = ? WHERE name = ?",
                     (clean, old_name),
                 )
                 conn.execute(
-                    "UPDATE products SET category = ? WHERE LOWER(category) = LOWER(?)",
+                    "UPDATE products SET category = ? WHERE category = ?",
                     (clean, old_name),
                 )
             return True

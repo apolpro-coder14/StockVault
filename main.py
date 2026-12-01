@@ -1,7 +1,8 @@
 import sys
 from pathlib import Path
+from time import monotonic
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
@@ -25,9 +26,16 @@ from PyQt6.QtWidgets import (
 
 from database import Database
 from dialogs import ProductDialog, ProductHistoryDialog, SettingsDialog
+from notifications import (
+    InAppToast,
+    NotificationBellButton,
+    NotificationPopover,
+    UpdateDialog,
+)
 from theme import (
     APP_NAME,
     APP_SUBTITLE,
+    StyledCheckBox,
     StyledComboBox,
     build_stylesheet,
     cleanup_unused_images,
@@ -40,6 +48,7 @@ from theme import (
     resolve_app_path,
     save_image_copy,
 )
+from updater import UpdateCheckWorker, get_current_version
 
 
 class ClickableCategoryCard(QFrame):
@@ -77,6 +86,20 @@ class StockVaultApp(QMainWindow):
         self._last_grid_cols = 0
         self._last_cat_cols = 0
 
+        # Notifications & GitHub update state
+        self._available_update = None
+        self._dismissed_update_tag = None
+        self._update_unread = False
+        self._pending_update_toast = False
+        self._is_checking_updates = False
+        self._update_status_text = f"Up to date (v{get_current_version()})"
+        self._update_check_worker = None
+
+        self._low_stock_products = []
+        self._unread_low_stock_keys = set()
+        self._known_low_stock_keys = set()
+        self._low_stock_initialized = False
+
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
 
@@ -88,8 +111,33 @@ class StockVaultApp(QMainWindow):
         self.stack.addWidget(self.signup_page)
         self.stack.addWidget(self.warehouse_page)
 
+        self.notification_popover = NotificationPopover(
+            parent=self,
+            on_install_update=self.open_update_dialog,
+            on_dismiss_update=self.dismiss_update_notification,
+            on_view_product=self.focus_product_from_notification,
+            on_restock_product=self.restock_product_from_notification,
+            on_mark_all_read=self.mark_all_notifications_read,
+        )
+        self.in_app_toast = InAppToast(self)
+
         self.apply_theme(self.theme_name)
-        self.show_login()
+
+        remembered_user = (self.db.get_setting("remembered_user", "") or "").strip()
+        if remembered_user and self.db.user_exists(remembered_user):
+            self.current_user = remembered_user
+            self.show_warehouse()
+        else:
+            if remembered_user:
+                self.db.set_setting("remembered_user", "")
+            self.show_login()
+
+        # Automatic GitHub update check on startup and every 30 minutes
+        QTimer.singleShot(1500, lambda: self.check_for_updates(manual=False))
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(30 * 60 * 1000)
+        self._update_timer.timeout.connect(lambda: self.check_for_updates(manual=False))
+        self._update_timer.start()
 
     def apply_theme(self, theme_name):
         self.theme_name = theme_name
@@ -98,6 +146,7 @@ class StockVaultApp(QMainWindow):
         if app:
             app.setStyleSheet(build_stylesheet(theme_name))
         self.signup_status.setStyleSheet(get_banner_style("error", theme_name))
+        self.notification_btn.set_theme(theme_name)
         self._update_avatar_button()
         if self.stack.currentWidget() == self.warehouse_page:
             self.render_products()
@@ -144,6 +193,8 @@ class StockVaultApp(QMainWindow):
         self.login_pass.setPlaceholderText("Enter your password")
         self.login_pass.setEchoMode(QLineEdit.EchoMode.Password)
 
+        self.remember_me_checkbox = StyledCheckBox("Remember me")
+
         login_btn = QPushButton("Log In")
         login_btn.setObjectName("PrimaryButton")
         login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -165,7 +216,9 @@ class StockVaultApp(QMainWindow):
         layout.addWidget(self.login_user)
         layout.addWidget(pass_lbl)
         layout.addWidget(self.login_pass)
-        layout.addSpacing(8)
+        layout.addSpacing(2)
+        layout.addWidget(self.remember_me_checkbox)
+        layout.addSpacing(6)
         layout.addWidget(login_btn)
         layout.addWidget(signup_btn)
 
@@ -284,6 +337,9 @@ class StockVaultApp(QMainWindow):
         self.nav_categories_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.nav_categories_btn.clicked.connect(lambda: self.set_section("categories"))
 
+        self.notification_btn = NotificationBellButton(theme_name=self.theme_name)
+        self.notification_btn.clicked.connect(self.open_notifications_popover)
+
         self.avatar_btn = QPushButton("U")
         self.avatar_btn.setObjectName("AvatarButton")
         self.avatar_btn.setToolTip("Account & Settings")
@@ -295,6 +351,7 @@ class StockVaultApp(QMainWindow):
         header_layout.addWidget(self.nav_inventory_btn)
         header_layout.addWidget(self.nav_categories_btn)
         header_layout.addStretch()
+        header_layout.addWidget(self.notification_btn)
         header_layout.addWidget(self.avatar_btn)
 
         root_layout.addWidget(header)
@@ -511,12 +568,6 @@ class StockVaultApp(QMainWindow):
         settings_action.triggered.connect(self.open_settings)
         menu.addAction(settings_action)
 
-        next_theme = "light" if self.theme_name == "dark" else "dark"
-        toggle_label = "Switch to Light Theme" if next_theme == "light" else "Switch to Dark Theme"
-        theme_action = QAction(toggle_label, self)
-        theme_action.triggered.connect(lambda: self.apply_theme(next_theme))
-        menu.addAction(theme_action)
-
         menu.addSeparator()
 
         logout_action = QAction("Log Out", self)
@@ -536,8 +587,21 @@ class StockVaultApp(QMainWindow):
             self._update_avatar_button()
 
         def on_username_change(new_name):
+            old_name = self.current_user
             self.current_user = new_name
+            if self.db.get_setting("remembered_user", "") == old_name:
+                self.db.set_setting("remembered_user", new_name)
             self._update_avatar_button()
+
+        def on_update_sync(info, status_text):
+            self._available_update = info
+            self._update_status_text = status_text
+            if info is not None:
+                self._dismissed_update_tag = None
+                self._update_unread = True
+            else:
+                self._update_unread = False
+            self._refresh_notification_ui()
 
         dialog = SettingsDialog(
             db=self.db,
@@ -547,6 +611,251 @@ class StockVaultApp(QMainWindow):
             on_theme_change=self.apply_theme,
             on_avatar_change=on_avatar_change,
             on_username_change=on_username_change,
+            available_update=self._available_update,
+            on_update_sync=on_update_sync,
+            update_status_text=self._update_status_text,
+            parent=self,
+        )
+        dialog.exec()
+
+    # ---------- NOTIFICATIONS & GITHUB UPDATES ----------
+    def _active_update_for_display(self):
+        if (
+            self._available_update
+            and self._available_update.tag_name != self._dismissed_update_tag
+        ):
+            return self._available_update
+        return None
+
+    def _unread_notification_count(self):
+        update_count = 1 if (self._active_update_for_display() and self._update_unread) else 0
+        return update_count + len(self._unread_low_stock_keys)
+
+    def _refresh_notification_ui(self):
+        active_upd = self._active_update_for_display()
+        unread_total = self._unread_notification_count()
+        self.notification_btn.set_badge_state(
+            unread_total, has_update=active_upd is not None
+        )
+        if self.notification_popover.isVisible():
+            self._populate_notifications_popover()
+
+    def _populate_notifications_popover(self):
+        active_upd = self._active_update_for_display()
+        self.notification_popover.populate(
+            update_info=active_upd,
+            update_unread=self._update_unread,
+            low_stock_items=self._low_stock_products,
+            unread_low_keys=self._unread_low_stock_keys,
+            unread_total=self._unread_notification_count(),
+        )
+
+    def open_notifications_popover(self):
+        if self.notification_popover.isVisible():
+            self.notification_popover.hide()
+            return
+        if monotonic() - self.notification_popover.last_hide_time < 0.2:
+            return
+        self._populate_notifications_popover()
+        pos = self.notification_btn.mapToGlobal(self.notification_btn.rect().bottomRight())
+        pos.setX(pos.x() - self.notification_popover.width())
+        pos.setY(pos.y() + 8)
+        self.notification_popover.move(pos)
+        self.notification_popover.show()
+
+    def mark_all_notifications_read(self):
+        self._update_unread = False
+        self._unread_low_stock_keys.clear()
+        self._refresh_notification_ui()
+
+    def dismiss_update_notification(self):
+        if self._available_update:
+            self._dismissed_update_tag = self._available_update.tag_name
+            self._update_unread = False
+            if self.in_app_toast.isVisible() and self.in_app_toast.property("kind") == "update":
+                self.in_app_toast.hide()
+            self._refresh_notification_ui()
+
+    def focus_product_from_notification(self, product):
+        key = (product["id"], "out" if product["quantity"] <= 0 else "low")
+        self._unread_low_stock_keys.discard(key)
+        self._refresh_notification_ui()
+        self.set_section("inventory")
+        self.category_filter.setCurrentIndex(0)
+        self.search_input.setText(product["name"])
+
+    def restock_product_from_notification(self, product):
+        key = (product["id"], "out" if product["quantity"] <= 0 else "low")
+        self._unread_low_stock_keys.discard(key)
+        self._refresh_notification_ui()
+        self.set_section("inventory")
+        latest = next((p for p in self._all_products if p["id"] == product["id"]), product)
+        self.open_edit_product(latest)
+
+    def _sync_low_stock_notifications(self):
+        low_items = [p for p in self._all_products if is_low_stock(p)]
+        low_items.sort(key=lambda p: (0 if p["quantity"] <= 0 else 1, p["quantity"], p["name"].lower()))
+        current_keys = {
+            (p["id"], "out" if p["quantity"] <= 0 else "low") for p in low_items
+        }
+        # Remove alerts for products that were restocked or deleted
+        self._unread_low_stock_keys &= current_keys
+
+        if not self._low_stock_initialized:
+            self._unread_low_stock_keys = set(current_keys)
+            self._known_low_stock_keys = set(current_keys)
+            self._low_stock_initialized = True
+        else:
+            newly_triggered = current_keys - self._known_low_stock_keys
+            self._unread_low_stock_keys |= newly_triggered
+            self._known_low_stock_keys = set(current_keys)
+            if (
+                newly_triggered
+                and self.stack.currentWidget() == self.warehouse_page
+                and not (
+                    self.in_app_toast.isVisible()
+                    and self.in_app_toast.property("kind") == "update"
+                )
+            ):
+                triggered_product = next(
+                    (
+                        p
+                        for p in low_items
+                        if (p["id"], "out" if p["quantity"] <= 0 else "low") in newly_triggered
+                    ),
+                    None,
+                )
+                if triggered_product:
+                    is_out = triggered_product["quantity"] <= 0
+                    qty_txt = format_quantity(
+                        triggered_product["quantity"], triggered_product["unit"]
+                    )
+                    self.in_app_toast.show_toast(
+                        title=triggered_product["name"],
+                        message=(
+                            f"Stock depleted ({qty_txt})."
+                            if is_out
+                            else f"Running low — only {qty_txt} remaining."
+                        ),
+                        kind="danger" if is_out else "warn",
+                        badge_text="OUT OF STOCK" if is_out else "LOW STOCK",
+                        action_text="Restock",
+                        on_action=lambda p=triggered_product: self.restock_product_from_notification(p),
+                        auto_hide_ms=6000,
+                    )
+
+        self._low_stock_products = low_items
+        self._refresh_notification_ui()
+
+    def _show_update_toast(self, info):
+        self.in_app_toast.show_toast(
+            title=f"StockVault v{info.version} Available",
+            message=f"Update from v{get_current_version()} to v{info.version} is ready from GitHub.",
+            kind="update",
+            badge_text="UPDATE",
+            action_text="Install & Restart",
+            on_action=self.open_update_dialog,
+            auto_hide_ms=0,
+        )
+
+    def check_for_updates(self, manual=False):
+        if self._is_checking_updates:
+            return
+        self._is_checking_updates = True
+        self._update_status_text = "Checking GitHub..."
+        self._refresh_notification_ui()
+
+        worker = UpdateCheckWorker(manual=manual, parent=self)
+        worker.update_available.connect(
+            lambda info, m=manual: self._on_update_available(info, m)
+        )
+        worker.up_to_date.connect(
+            lambda ver, m=manual: self._on_up_to_date(ver, m)
+        )
+        worker.check_failed.connect(
+            lambda err, m=manual: self._on_update_check_failed(err, m)
+        )
+        worker.finished.connect(self._on_update_worker_finished)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _on_update_worker_finished(self):
+        if self._update_check_worker is not None:
+            self._update_check_worker.deleteLater()
+            self._update_check_worker = None
+
+    def _on_update_available(self, info, manual):
+        self._is_checking_updates = False
+        is_new_tag = (
+            self._available_update is None
+            or self._available_update.tag_name != info.tag_name
+        )
+        self._available_update = info
+        if manual:
+            self._dismissed_update_tag = None
+        self._update_status_text = f"Update v{info.version} ready"
+
+        if info.tag_name != self._dismissed_update_tag:
+            if is_new_tag or manual:
+                self._update_unread = True
+                if self.stack.currentWidget() == self.warehouse_page:
+                    self._show_update_toast(info)
+                else:
+                    self._pending_update_toast = True
+
+        self._refresh_notification_ui()
+
+    def _on_up_to_date(self, version, manual):
+        self._is_checking_updates = False
+        self._available_update = None
+        self._update_unread = False
+        self._pending_update_toast = False
+        self._update_status_text = f"Up to date (v{version})"
+        self._refresh_notification_ui()
+
+        if (
+            manual
+            and self.stack.currentWidget() == self.warehouse_page
+            and not self.notification_popover.isVisible()
+        ):
+            self.in_app_toast.show_toast(
+                title="You're Up to Date",
+                message=f"StockVault v{version} is the latest release on GitHub.",
+                kind="update",
+                badge_text="UP TO DATE",
+                action_text=None,
+                on_action=None,
+                auto_hide_ms=4000,
+            )
+
+    def _on_update_check_failed(self, error_msg, manual):
+        self._is_checking_updates = False
+        if manual:
+            self._update_status_text = error_msg
+            if (
+                self.stack.currentWidget() == self.warehouse_page
+                and not self.notification_popover.isVisible()
+            ):
+                self.in_app_toast.show_toast(
+                    title="Update Check Failed",
+                    message=error_msg,
+                    kind="warn",
+                    badge_text="ERROR",
+                    action_text="Retry",
+                    on_action=lambda: self.check_for_updates(manual=True),
+                    auto_hide_ms=6000,
+                )
+        elif not self._available_update:
+            self._update_status_text = "Could not reach GitHub"
+        self._refresh_notification_ui()
+
+    def open_update_dialog(self):
+        if not self._available_update:
+            return
+        self.in_app_toast.hide()
+        dialog = UpdateDialog(
+            update_info=self._available_update,
+            theme_name=self.theme_name,
             parent=self,
         )
         dialog.exec()
@@ -568,6 +877,8 @@ class StockVaultApp(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "in_app_toast") and self.in_app_toast.isVisible():
+            self.in_app_toast.reposition()
         if self.stack.currentWidget() != self.warehouse_page:
             return
         if (
@@ -600,10 +911,6 @@ class StockVaultApp(QMainWindow):
 
     def open_category_menu(self, category_name, anchor_btn):
         menu = self._create_styled_menu()
-
-        view_action = QAction("View Products", self)
-        view_action.triggered.connect(lambda: self.view_category_products(category_name))
-        menu.addAction(view_action)
 
         rename_action = QAction("Rename Category", self)
         rename_action.triggered.connect(lambda: self.rename_category_prompt(category_name))
@@ -725,6 +1032,7 @@ class StockVaultApp(QMainWindow):
     def show_login(self, success_msg=None):
         self.login_user.clear()
         self.login_pass.clear()
+        self.remember_me_checkbox.setChecked(False)
         if success_msg:
             self.login_status.setStyleSheet(get_banner_style("success", self.theme_name))
             self.login_status.setText(success_msg)
@@ -745,8 +1053,13 @@ class StockVaultApp(QMainWindow):
     def show_warehouse(self):
         self._update_avatar_button()
         self.search_input.clear()
+        self._low_stock_initialized = False
         self.set_section("inventory")
         self.stack.setCurrentWidget(self.warehouse_page)
+        if self._pending_update_toast and self._active_update_for_display():
+            self._pending_update_toast = False
+            self._show_update_toast(self._active_update_for_display())
+        self._refresh_notification_ui()
 
     def set_login_error(self, msg):
         self.login_status.setStyleSheet(get_banner_style("error", self.theme_name))
@@ -763,6 +1076,10 @@ class StockVaultApp(QMainWindow):
 
         if self.db.verify_user(username, password):
             self.current_user = username
+            if self.remember_me_checkbox.isChecked():
+                self.db.set_setting("remembered_user", username)
+            else:
+                self.db.set_setting("remembered_user", "")
             self.show_warehouse()
         else:
             self.set_login_error("Invalid username or password.")
@@ -791,7 +1108,16 @@ class StockVaultApp(QMainWindow):
 
     def handle_logout(self):
         self.current_user = None
+        self.db.set_setting("remembered_user", "")
+        self.in_app_toast.hide()
+        self.notification_popover.hide()
         self.show_login()
+
+    def closeEvent(self, event):
+        self._update_timer.stop()
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            self._update_check_worker.wait(1500)
+        super().closeEvent(event)
 
     def open_add_product(self):
         dialog = ProductDialog(db=self.db, theme_name=self.theme_name, parent=self)
@@ -852,10 +1178,18 @@ class StockVaultApp(QMainWindow):
         self.db.adjust_quantity(product_id, direction)
         self.refresh_products()
 
-    def remove_product(self, product_id):
-        self.db.delete_product(product_id)
-        cleanup_unused_images(self.db)
-        self.refresh_products()
+    def remove_product(self, product):
+        reply = QMessageBox.question(
+            self,
+            "Delete Product",
+            f"Are you sure you want to delete '{product['name']}'?\n\nThis action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.db.delete_product(product["id"])
+            cleanup_unused_images(self.db)
+            self.refresh_products()
 
     def _refresh_category_filter(self):
         current = self.category_filter.currentText() or "All Categories"
@@ -868,16 +1202,13 @@ class StockVaultApp(QMainWindow):
         self.category_filter.setCurrentIndex(idx if idx >= 0 else 0)
         self.category_filter.blockSignals(False)
 
-    def refresh_products(self):
-        self._all_products = self.db.get_products()
-        self._refresh_category_filter()
-
-        low_count = sum(1 for p in self._all_products if is_low_stock(p))
-        total_cost = sum(p["quantity"] * p["buy_price"] for p in self._all_products)
-        total_rev = sum(p["quantity"] * p["sell_price"] for p in self._all_products)
+    def _update_stats(self, products):
+        low_count = sum(1 for p in products if is_low_stock(p))
+        total_cost = sum(p["quantity"] * p["buy_price"] for p in products)
+        total_rev = sum(p["quantity"] * p["sell_price"] for p in products)
         est_profit = total_rev - total_cost
 
-        self.total_products_val.setText(str(len(self._all_products)))
+        self.total_products_val.setText(str(len(products)))
         self.low_stock_val.setText(str(low_count))
         self.low_stock_val.setObjectName("StatValueWarn" if low_count > 0 else "StatValue")
         self.low_stock_val.style().unpolish(self.low_stock_val)
@@ -895,6 +1226,10 @@ class StockVaultApp(QMainWindow):
         self.est_profit_val.style().unpolish(self.est_profit_val)
         self.est_profit_val.style().polish(self.est_profit_val)
 
+    def refresh_products(self):
+        self._all_products = self.db.get_products()
+        self._refresh_category_filter()
+        self._sync_low_stock_notifications()
         self.apply_filters()
 
     def apply_filters(self):
@@ -902,10 +1237,15 @@ class StockVaultApp(QMainWindow):
         selected_cat = self.category_filter.currentText()
         sort_mode = self.sort_combo.currentData() or "name_asc"
 
+        if selected_cat and selected_cat != "All Categories":
+            cat_products = [p for p in self._all_products if p["category"] == selected_cat]
+        else:
+            cat_products = self._all_products
+
+        self._update_stats(cat_products)
+
         filtered = []
-        for p in self._all_products:
-            if selected_cat and selected_cat != "All Categories" and p["category"] != selected_cat:
-                continue
+        for p in cat_products:
             if query and query not in p["name"].lower() and query not in p["category"].lower():
                 continue
             filtered.append(p)
@@ -961,7 +1301,7 @@ class StockVaultApp(QMainWindow):
         trash_btn.setObjectName("TrashButton")
         trash_btn.setToolTip("Delete product")
         trash_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        trash_btn.clicked.connect(lambda: self.remove_product(pid))
+        trash_btn.clicked.connect(lambda: self.remove_product(product))
 
         return minus_btn, qty_lbl, plus_btn, info_btn, edit_btn, trash_btn
 

@@ -21,6 +21,9 @@ from PyQt6.QtWidgets import (
 )
 
 from theme import (
+    APP_NAME,
+    APP_SUBTITLE,
+    GITHUB_REPO,
     SUPPORTED_IMAGE_EXTS,
     PhotoDropArea,
     StyledComboBox,
@@ -32,6 +35,8 @@ from theme import (
     resolve_app_path,
     save_image_copy,
 )
+from notifications import UpdateDialog
+from updater import UpdateCheckWorker, get_current_version
 
 
 class ProductDialog(QDialog):
@@ -477,7 +482,7 @@ class ProductHistoryDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Tabbed Settings modal: Profile & Theme, plus Account (Username & Password)."""
+    """Tabbed Settings modal: General, Security, and About."""
 
     def __init__(
         self,
@@ -488,11 +493,14 @@ class SettingsDialog(QDialog):
         on_theme_change,
         on_avatar_change,
         on_username_change,
+        available_update=None,
+        on_update_sync=None,
+        update_status_text=None,
         parent=None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setFixedWidth(440)
+        self.setFixedWidth(520)
         self.db = db
         self.username = username
         self.current_theme = current_theme
@@ -500,19 +508,32 @@ class SettingsDialog(QDialog):
         self.on_theme_change = on_theme_change
         self.on_avatar_change = on_avatar_change
         self.on_username_change = on_username_change
+        self._found_update = available_update
+        self.on_update_sync = on_update_sync
+        self._update_worker = None
+        self.update_status_text = (
+            update_status_text
+            or (
+                f"Version v{available_update.version} is available"
+                if available_update
+                else f"Up to date (v{get_current_version()})"
+            )
+        )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.setSpacing(14)
+        layout.setContentsMargins(26, 24, 26, 24)
+        layout.setSpacing(18)
 
         title = QLabel("Settings")
         title.setObjectName("Title")
-        title.setStyleSheet("font-size: 20px;")
+        title.setStyleSheet("font-size: 22px;")
         layout.addWidget(title)
 
         tabs = QTabWidget()
+        tabs.tabBar().setCursor(Qt.CursorShape.PointingHandCursor)
         tabs.addTab(self._build_general_tab(), "General")
-        tabs.addTab(self._build_account_tab(), "Account & Security")
+        tabs.addTab(self._build_account_tab(), "Security")
+        tabs.addTab(self._build_about_tab(), "About")
         layout.addWidget(tabs)
 
         close_btn = QPushButton("Done")
@@ -523,25 +544,26 @@ class SettingsDialog(QDialog):
 
     def _build_general_tab(self):
         tab = QWidget()
-        tab.setStyleSheet("background: transparent;")
+        tab.setObjectName("TabPage")
         layout = QVBoxLayout(tab)
-        layout.setSpacing(12)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(14)
 
         avatar_lbl = QLabel("Profile Photo")
         avatar_lbl.setObjectName("FieldLabel")
         layout.addWidget(avatar_lbl)
 
         avatar_row = QHBoxLayout()
-        avatar_row.setSpacing(14)
+        avatar_row.setSpacing(18)
 
         self.avatar_preview = QLabel()
-        self.avatar_preview.setFixedSize(68, 68)
+        self.avatar_preview.setFixedSize(72, 72)
         self.avatar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.avatar_preview.setStyleSheet("background: transparent;")
         self._refresh_avatar_preview()
 
         avatar_btns = QVBoxLayout()
-        avatar_btns.setSpacing(6)
+        avatar_btns.setSpacing(8)
 
         pick_btn = QPushButton("Change Profile Photo")
         pick_btn.setObjectName("SecondaryButton")
@@ -565,36 +587,200 @@ class SettingsDialog(QDialog):
         self.general_status.hide()
         layout.addWidget(self.general_status)
 
+        layout.addSpacing(8)
+
         theme_lbl = QLabel("Appearance")
         theme_lbl.setObjectName("FieldLabel")
         layout.addWidget(theme_lbl)
 
         theme_row = QHBoxLayout()
-        theme_row.setSpacing(10)
+        theme_row.setSpacing(12)
 
         self.dark_btn = QPushButton("Dark Theme")
         self.dark_btn.setObjectName("ViewToggle")
+        self.dark_btn.setMinimumHeight(38)
         self.dark_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.dark_btn.clicked.connect(lambda: self.select_theme("dark"))
 
         self.light_btn = QPushButton("Light Theme")
         self.light_btn.setObjectName("ViewToggle")
+        self.light_btn.setMinimumHeight(38)
         self.light_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.light_btn.clicked.connect(lambda: self.select_theme("light"))
 
         theme_row.addWidget(self.dark_btn)
         theme_row.addWidget(self.light_btn)
         layout.addLayout(theme_row)
+
         layout.addStretch()
 
         self._update_theme_buttons()
         return tab
 
+    def _build_about_tab(self):
+        tab = QWidget()
+        tab.setObjectName("TabPage")
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(16)
+
+        # App Info Card
+        info_card = QFrame()
+        info_card.setObjectName("HistoryItem")
+        info_l = QVBoxLayout(info_card)
+        info_l.setContentsMargins(18, 16, 18, 16)
+        info_l.setSpacing(8)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+
+        app_lbl = QLabel(APP_NAME)
+        app_lbl.setObjectName("Title")
+        app_lbl.setStyleSheet("font-size: 20px;")
+
+        ver_badge = QLabel(f"v{get_current_version()}")
+        ver_badge.setObjectName("CategoryBadge")
+        ver_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        header_row.addWidget(app_lbl)
+        header_row.addWidget(ver_badge)
+        header_row.addStretch()
+
+        sub_lbl = QLabel(APP_SUBTITLE)
+        sub_lbl.setObjectName("Subtitle")
+
+        made_by_lbl = QLabel("Made by craftr-dev")
+        made_by_lbl.setObjectName("FieldLabel")
+        made_by_lbl.setStyleSheet("font-size: 13px;")
+
+        repo_url = f"https://github.com/{GITHUB_REPO}"
+        repo_lbl = QLabel(
+            f'<a href="{repo_url}" style="color: #818cf8; text-decoration: none;">github.com/{GITHUB_REPO}</a>'
+        )
+        repo_lbl.setOpenExternalLinks(True)
+        repo_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        repo_lbl.setStyleSheet("font-size: 12px; background: transparent;")
+
+        info_l.addLayout(header_row)
+        info_l.addWidget(sub_lbl)
+        info_l.addSpacing(4)
+        info_l.addWidget(made_by_lbl)
+        info_l.addWidget(repo_lbl)
+        layout.addWidget(info_card)
+
+        # Updates Card
+        upd_card = QFrame()
+        upd_card.setObjectName("HistoryItem")
+        upd_l = QVBoxLayout(upd_card)
+        upd_l.setContentsMargins(18, 14, 18, 14)
+        upd_l.setSpacing(10)
+
+        updates_lbl = QLabel("Software Updates")
+        updates_lbl.setObjectName("FieldLabel")
+
+        updates_row = QHBoxLayout()
+        updates_row.setSpacing(12)
+
+        status_col = QVBoxLayout()
+        status_col.setSpacing(2)
+        ver_info = QLabel(f"Installed version: v{get_current_version()}")
+        ver_info.setObjectName("ProductName")
+        ver_info.setStyleSheet("font-size: 13px;")
+
+        self.upd_status_lbl = QLabel(self.update_status_text)
+        self.upd_status_lbl.setObjectName("Subtitle")
+        self.upd_status_lbl.setStyleSheet("font-size: 12px;")
+        self.upd_status_lbl.setWordWrap(True)
+
+        status_col.addWidget(ver_info)
+        status_col.addWidget(self.upd_status_lbl)
+
+        self.check_upd_btn = QPushButton("Check for Updates")
+        self.check_upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_upd_btn.clicked.connect(self._on_update_btn_clicked)
+
+        if self._found_update is not None:
+            self._set_update_btn_style("PrimaryButton", "Update")
+        else:
+            self._set_update_btn_style("SecondaryButton", "Check for Updates")
+
+        updates_row.addLayout(status_col, 1)
+        updates_row.addWidget(self.check_upd_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        upd_l.addWidget(updates_lbl)
+        upd_l.addLayout(updates_row)
+        layout.addWidget(upd_card)
+
+        layout.addStretch()
+        return tab
+
+    def _set_update_btn_style(self, obj_name, text, enabled=True):
+        self.check_upd_btn.setObjectName(obj_name)
+        self.check_upd_btn.setText(text)
+        self.check_upd_btn.setEnabled(enabled)
+        self.check_upd_btn.style().unpolish(self.check_upd_btn)
+        self.check_upd_btn.style().polish(self.check_upd_btn)
+
+    def _on_update_btn_clicked(self):
+        if self._found_update is not None:
+            dlg = UpdateDialog(
+                update_info=self._found_update,
+                theme_name=self.current_theme,
+                parent=self,
+            )
+            dlg.exec()
+            return
+
+        if self._update_worker and self._update_worker.isRunning():
+            return
+
+        self._set_update_btn_style("SecondaryButton", "Checking...", enabled=False)
+        self.upd_status_lbl.setText("Checking GitHub for updates...")
+
+        worker = UpdateCheckWorker(manual=True, parent=self)
+        worker.update_available.connect(self._on_inline_update_found)
+        worker.up_to_date.connect(self._on_inline_up_to_date)
+        worker.check_failed.connect(self._on_inline_check_failed)
+        worker.finished.connect(self._on_inline_worker_finished)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_inline_worker_finished(self):
+        if self._update_worker is not None:
+            self._update_worker.deleteLater()
+            self._update_worker = None
+
+    def _on_inline_update_found(self, info):
+        self._found_update = info
+        status_msg = f"Version v{info.version} is available"
+        self.upd_status_lbl.setText(status_msg)
+        self._set_update_btn_style("PrimaryButton", "Update", enabled=True)
+        if self.on_update_sync:
+            self.on_update_sync(info, status_msg)
+
+    def _on_inline_up_to_date(self, version):
+        self._found_update = None
+        status_msg = f"You're on the latest version (v{version})"
+        self.upd_status_lbl.setText(status_msg)
+        self._set_update_btn_style("SuccessButton", "✓ Up to Date", enabled=True)
+        if self.on_update_sync:
+            self.on_update_sync(None, f"Up to date (v{version})")
+
+    def _on_inline_check_failed(self, error_msg):
+        self.upd_status_lbl.setText(error_msg)
+        self._set_update_btn_style("SecondaryButton", "Retry Check", enabled=True)
+
+    def done(self, result):
+        if self._update_worker and self._update_worker.isRunning():
+            self._update_worker.wait(1500)
+        super().done(result)
+
     def _build_account_tab(self):
         tab = QWidget()
-        tab.setStyleSheet("background: transparent;")
+        tab.setObjectName("TabPage")
         layout = QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(12)
 
         self.account_status = QLabel()
         self.account_status.setWordWrap(True)
@@ -606,7 +792,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(user_title)
 
         user_row = QHBoxLayout()
-        user_row.setSpacing(8)
+        user_row.setSpacing(10)
         self.new_user_input = QLineEdit()
         self.new_user_input.setText(self.username)
         self.new_user_input.setPlaceholderText("New username")
@@ -620,7 +806,7 @@ class SettingsDialog(QDialog):
         user_row.addWidget(save_user_btn)
         layout.addLayout(user_row)
 
-        layout.addSpacing(8)
+        layout.addSpacing(12)
 
         pass_title = QLabel("Change Password")
         pass_title.setObjectName("FieldLabel")
@@ -646,6 +832,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.old_pass_input)
         layout.addWidget(self.new_pass1_input)
         layout.addWidget(self.new_pass2_input)
+        layout.addSpacing(4)
         layout.addWidget(save_pass_btn)
         layout.addStretch()
         return tab
@@ -695,9 +882,9 @@ class SettingsDialog(QDialog):
         initial = self.username[0].upper() if self.username else "U"
         pix = make_rounded_pixmap(
             self.avatar_path,
-            68,
-            68,
-            radius=34,
+            72,
+            72,
+            radius=36,
             theme_name=self.current_theme,
             fallback_text=initial,
         )
