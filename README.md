@@ -1,91 +1,69 @@
+<img src="assets/logo.png" alt="StockVault Logo" width="64" align="left" />
+
 # StockVault
 
-Warehouse & Inventory Tracker desktop application.
+Warehouse & Inventory Tracker — clean, lightweight desktop application.
+
+<br clear="left" />
+
+StockVault helps you organize products by category, track stock levels and history, get low-stock alerts, and keep your data stored locally with SQLite—no cloud account required.
 
 ---
 
-## Quick Start
+## Download (Recommended)
 
-### Windows
+Ready-to-use installers and executables for **Windows**, **macOS**, and **Linux** are available on the [GitHub Releases](https://github.com/craftr-dev/StockVault/releases) page:
 
-Run the standalone executable directly:
+| Platform | Package | How to Run |
+| --- | --- | --- |
+| **Windows** | `.exe` | Download and run `StockVault.exe` directly. |
+| **macOS** | `.dmg` | Open the `.dmg`, drag `StockVault.app` to **Applications**, and launch it. |
+| **Linux** | `.AppImage` | Make executable (`chmod +x StockVault*.AppImage`) and run it. |
 
-```text
-Windows/StockVault.exe
-```
-
-### macOS
-
-Open the disk image and drag `StockVault.app` to Applications (or launch it directly):
-
-```text
-Mac/StockVault.dmg
-```
-
-> On first launch, macOS may show a security/permission popup — simply approve it to open the app.
-
-### Linux (Python)
-
-Follow the steps below to run StockVault from source.
+> **macOS note:** On first launch, macOS may ask for permission to open an app from an unidentified developer—approve it in **System Settings → Privacy & Security**.
 
 ---
 
-## Running from Source (Linux / Python)
+## Run from Source (Python)
 
-### Requirements
+If you prefer to run StockVault directly with Python:
 
-- Python 3.10 or higher
+**Requirements:** Python 3.10 or higher
 
-<br>
-
-### 1. Open the Python Folder
-
-Navigate to the `Python` directory inside the project:
+### 1. Clone the Repository
 
 ```bash
-cd Python
+git clone https://github.com/craftr-dev/StockVault.git
+cd StockVault
 ```
 
-### 2. Create a Virtual Environment
+### 2. Create & Activate a Virtual Environment
 
-Creates an isolated Python environment without modifying system packages:
-
+**Linux / macOS:**
 ```bash
 python3 -m venv .venv
-```
-
-### 3. Activate the Virtual Environment
-
-Activates the virtual environment for the current terminal session:
-
-```bash
 source .venv/bin/activate
 ```
 
-### 4. Install Dependencies
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
 
-Installs the required packages (`PyQt6`) listed in `requirements.txt`:
+### 3. Install Dependencies & Run
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 5. Run the Application
-
-Launches the StockVault GUI:
-
-```bash
 python main.py
 ```
 
 ---
 
-## Subsequent Runs
-
-To launch the app again later, open the `Python` folder, activate the virtual environment, and run `main.py`:
+## Next Launches (Source)
 
 ```bash
-cd Python
-source .venv/bin/activate
+cd StockVault
+source .venv/bin/activate   # On Windows: .venv\Scripts\Activate.ps1
 python main.py
 ```
