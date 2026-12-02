@@ -1,10 +1,14 @@
-<img src="assets/logo.png" alt="StockVault Logo" width="64" align="left" />
-
-# StockVault
-
-Warehouse & Inventory Tracker — clean, lightweight desktop application.
-
-<br clear="left" />
+<table>
+  <tr>
+    <td valign="middle">
+      <img src="assets/logo.png" alt="StockVault Logo" width="200" />
+    </td>
+    <td valign="middle">
+      <h1>StockVault</h1>
+      <p>Warehouse &amp; Inventory Tracker — clean, lightweight desktop application.</p>
+    </td>
+  </tr>
+</table>
 
 StockVault helps you organize products by category, track stock levels and history, get low-stock alerts, and keep your data stored locally with SQLite—no cloud account required.
 
